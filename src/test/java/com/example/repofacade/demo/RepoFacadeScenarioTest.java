@@ -6,12 +6,18 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.sql.SQLException;
+import java.sql.SQLRecoverableException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
 import org.apache.ibatis.binding.BindingException;
+import org.apache.ibatis.exceptions.PersistenceException;
 import org.apache.ibatis.exceptions.TooManyResultsException;
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.apache.ibatis.type.TypeException;
@@ -29,9 +35,13 @@ import org.springframework.context.annotation.AnnotationConfigApplicationContext
 import org.springframework.core.Ordered;
 import org.springframework.core.env.MapPropertySource;
 import org.springframework.dao.DataAccessException;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.dao.EmptyResultDataAccessException;
 import org.springframework.dao.IncorrectResultSizeDataAccessException;
 import org.springframework.dao.InvalidDataAccessResourceUsageException;
+import org.springframework.transaction.CannotCreateTransactionException;
+import org.springframework.transaction.IllegalTransactionStateException;
 
 import com.example.repofacade.core.CommonResultStatus;
 import com.example.repofacade.core.ResultStatus;
@@ -223,6 +233,84 @@ class RepoFacadeScenarioTest {
             assertSame(DataResultStatus.SQLDISCON, facade.sel(() -> dead.selectById(1)).status());
         }
 
+        @Test
+        @DisplayName("조회 중 값 오류(0으로 나누기, 숫자 변환 실패)는 SQLNULL이 아니라 SYSTEM_ERROR(rc=99)")
+        void valueErrorInSelectIsSystemError() {
+            assertSame(DataResultStatus.SYSTEM_ERROR, facade.sel(() -> orderMapper.selectDividedByZero(1)).status());
+            assertSame(DataResultStatus.SYSTEM_ERROR, facade.sel(() -> orderMapper.selectByNameAsNumber()).status());
+        }
+
+        @Test
+        @DisplayName("SQLNULL은 NOT NULL 위반만 — 외래키 위반·숫자 변환 실패는 같은 스프링 예외로 와도 SYSTEM_ERROR")
+        void onlyNotNullViolationIsSqlNull() {
+            assertSame(DataResultStatus.SQLNULL, statusOfThrown(integrityViolation("23000", 1400)));   // Oracle INSERT
+            assertSame(DataResultStatus.SQLNULL, statusOfThrown(integrityViolation("72000", 1407)));   // Oracle UPDATE
+            assertSame(DataResultStatus.SQLNULL, statusOfThrown(integrityViolation("23502", 0)));      // 표준 SQLState
+            assertSame(DataResultStatus.SYSTEM_ERROR, statusOfThrown(integrityViolation("23000", 2291)));
+            assertSame(DataResultStatus.SYSTEM_ERROR, statusOfThrown(integrityViolation("42000", 1722)));
+            assertSame(DataResultStatus.SQLDUP, statusOfThrown(new DuplicateKeyException("중복")));
+        }
+
+        @Test
+        @DisplayName("람다 안에서 rc 확인 없이 value()를 부른 버그는, 원인이 DB 장애여도 rc로 바꾸지 않고 던진다")
+        void uncheckedValueInsideLambdaThrows() throws Exception {
+            OrderMapper dead = mapperOnDeadDb();
+            assertThrows(IllegalStateException.class,
+                    () -> facade.sel(() -> facade.sel(() -> dead.selectById(1)).value()));
+        }
+
+        @Test
+        @DisplayName("DB 예외를 cause로 품은 업무 예외는 rc로 바꾸지 않고 그대로 던진다")
+        void businessExceptionWithDbCauseThrows() {
+            for (Exception dbCause : List.of(new TooManyResultsException("2건"), new SQLRecoverableException("끊김"),
+                    new SQLException("그 외"))) {
+                RuntimeException business = new RuntimeException("업무 예외 8000", dbCause);
+                assertSame(business, assertThrows(RuntimeException.class, () -> statusOfThrown(business)));
+            }
+        }
+
+        @Test
+        @DisplayName("프레임워크가 DB 예외를 자기 타입으로 감싸면, 그 타입을 분류하는 규칙을 등록해 rc로 받는다")
+        void frameworkWrapperNeedsRule() {
+            class FrameworkDaoException extends RuntimeException {
+                FrameworkDaoException(Throwable cause) {
+                    super(cause);
+                }
+            }
+            DataExceptionRule rule = e -> e instanceof FrameworkDaoException
+                    && DataExceptionRule.hasCause(e, TooManyResultsException.class) ? DataResultStatus.SQLOVF : null;
+            try (AnnotationConfigApplicationContext custom = new AnnotationConfigApplicationContext()) {
+                custom.register(DefaultRepoFacade.class, ExceptionClassifier.class);
+                custom.registerBean("frameworkRule", DataExceptionRule.class, () -> rule);
+                custom.refresh();
+                assertSame(DataResultStatus.SQLOVF, custom.getBean(RepoFacade.class).sel(() -> {
+                    throw new FrameworkDaoException(new TooManyResultsException("2건"));
+                }).status());
+            }
+        }
+
+        @Test
+        @DisplayName("람다가 부른 모듈이 새 트랜잭션을 열다 난 연결 실패는 SQLDISCON, 트랜잭션 사용 오류는 던진다")
+        void transactionFailureInsideLambda() {
+            assertSame(DataResultStatus.SQLDISCON, statusOfThrown(
+                    new CannotCreateTransactionException("연결 실패", new SQLRecoverableException("끊김"))));
+            assertThrows(IllegalTransactionStateException.class,
+                    () -> statusOfThrown(new IllegalTransactionStateException("전파 설정 오류")));
+        }
+
+        @Test
+        @DisplayName("스프링 변환을 거치지 않은 MyBatis 예외(SqlSession 직접 사용)도 분류한다")
+        void rawMyBatisException() {
+            assertSame(DataResultStatus.SQLDISCON,
+                    statusOfThrown(new PersistenceException(new SQLRecoverableException("끊김"))));
+            assertSame(DataResultStatus.SYSTEM_ERROR,
+                    statusOfThrown(new PersistenceException(new SQLException("그 외"))));
+        }
+
+        private DataIntegrityViolationException integrityViolation(String sqlState, int errorCode) {
+            return new DataIntegrityViolationException("위반", new SQLException("ORA-" + errorCode, sqlState, errorCode));
+        }
+
         /* exec가 활성화되면 테스트로 해제한다 — 쓰기 실패 분류(SQLDUP/SQLNULL) 검증.
         @Test
         @DisplayName("PK 중복 INSERT는 SQLDUP(rc=20)")
@@ -381,6 +469,71 @@ class RepoFacadeScenarioTest {
     }
 
     @Nested
+    @DisplayName("실패 로그 — 어느 호출이 실패했는지 (예외 스택에서 읽는다)")
+    class FailureLog {
+
+        private static final String HERE = "com.example.repofacade.demo.RepoFacadeScenarioTest$FailureLog.";
+
+        @Test
+        @DisplayName("호출 위치와 매퍼 메서드가 찍힌다 — 예외 메시지에 매퍼 이름이 없는 2건 이상·연결 실패도")
+        void logsCallSite() throws Exception {
+            int line = currentLine();
+            assertLogged("SQLOVF [" + HERE + "logsCallSite(RepoFacadeScenarioTest.java:" + (line + 2) + ") -> selectByCustomer]",
+                    () -> facade.sel(() -> orderMapper.selectByCustomer("lee")));
+            assertLogged("SYSTEM_ERROR [" + HERE + "logsCallSite(RepoFacadeScenarioTest.java:" + (line + 4) + ") -> selectDividedByZero]",
+                    () -> facade.sel(() -> orderMapper.selectDividedByZero(1)));
+            OrderMapper dead = mapperOnDeadDb();
+            assertLogged("SQLDISCON [" + HERE + "logsCallSite(RepoFacadeScenarioTest.java:" + (line + 7) + ") -> selectById]",
+                    () -> facade.sel(() -> dead.selectById(1)));
+        }
+
+        @Test
+        @DisplayName("메서드 참조로 넘기면 파사드를 부른 줄이 찍힌다")
+        void logsCallSiteOfMethodReference() {
+            int line = currentLine();
+            assertLogged("logsCallSiteOfMethodReference(RepoFacadeScenarioTest.java:" + (line + 2) + ") -> selectByNameAsNumber]",
+                    () -> facade.sel(orderMapper::selectByNameAsNumber));
+        }
+
+        @Test
+        @DisplayName("여러 줄 람다는 실패한 줄이 찍힌다 — 안에서 파사드를 겹쳐 불러도")
+        void logsFailedLineOfBlockLambda() {
+            int line = currentLine();
+            assertLogged("logsFailedLineOfBlockLambda(RepoFacadeScenarioTest.java:" + (line + 5) + ") -> selectByCustomer]",
+                    () -> facade.sel(() -> {
+                        orderMapper.selectById(1);
+                        facade.sel(() -> orderMapper.selectAll());
+                        return orderMapper.selectByCustomer("lee");
+                    }));
+        }
+
+        @Test
+        @DisplayName("스택에 파사드가 없는 예외는 위치를 모른다고 찍을 뿐, 분류는 그대로 된다")
+        void unknownCallSite() {
+            TooManyResultsException madeOutside = new TooManyResultsException("파사드 밖에서 만든 예외");
+            assertLogged("SQLOVF [호출 위치 모름]", () -> statusOfThrown(madeOutside));
+        }
+
+        private int currentLine() {
+            return new Throwable().getStackTrace()[1].getLineNumber();
+        }
+
+        /** slf4j-simple은 찍을 때마다 System.err를 다시 읽으므로 잠깐 바꿔 로그를 받는다. */
+        private void assertLogged(String expected, Runnable call) {
+            PrintStream original = System.err;
+            ByteArrayOutputStream captured = new ByteArrayOutputStream();
+            System.setErr(new PrintStream(captured, true, StandardCharsets.UTF_8));
+            try {
+                call.run();
+            } finally {
+                System.setErr(original);
+            }
+            String log = captured.toString(StandardCharsets.UTF_8);
+            assertTrue(log.contains(expected), log);
+        }
+    }
+
+    @Nested
     @DisplayName("파사드 밖 매퍼 호출 감시 (MyBatis 인터셉터, 기본 off)")
     class Guard {
 
@@ -389,6 +542,7 @@ class RepoFacadeScenarioTest {
         void offByDefault() {
             assertEquals("kim", orderMapper.selectById(1).getCustomerName());
             assertTrue(ctx.getBeansOfType(FacadeCallHook.class).isEmpty());
+            assertTrue(ctx.getBean(SqlSessionFactory.class).getConfiguration().getInterceptors().isEmpty());
         }
 
         @Test

@@ -4,8 +4,10 @@ import java.sql.SQLNonTransientConnectionException;
 import java.sql.SQLRecoverableException;
 import java.sql.SQLTransientConnectionException;
 
+import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.RecoverableDataAccessException;
+import org.springframework.transaction.TransactionException;
 
 /**
  * 기술별 예외 분류 규칙. {@link ExceptionClassifier}가 일반 규칙(스프링 DataAccessException 계층)보다
@@ -25,6 +27,16 @@ public interface DataExceptionRule {
      */
     default boolean isCodeBug(RuntimeException e) {
         return false;
+    }
+
+    /**
+     * 데이터 접근 과정에서 나온 스프링 예외인가 — DAO 예외, 또는 트랜잭션 예외(람다가 부른 모듈이 새 트랜잭션을 열다 연결에
+     * 실패한 경우). cause 체인을 보기 전에 이것부터 확인한다. 확인하지 않으면 DB 예외를 cause로 품었을 뿐인 다른 예외
+     * — 실패 결과의 {@code value()}를 부른 IllegalStateException, 업무 예외 — 까지 rc로 바뀐다.
+     * 사내 프레임워크가 DB 예외를 자기 타입으로 감싼다면, 그 타입을 분류하는 규칙을 빈으로 등록한다.
+     */
+    static boolean isDataAccessFailure(RuntimeException e) {
+        return e instanceof DataAccessException || e instanceof TransactionException;
     }
 
     /**

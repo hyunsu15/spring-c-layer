@@ -36,6 +36,9 @@ public interface RepoFacade {
      *
      * <p>비었는지 미리 알 수 없는 지연 결과(커서·스트림 등 컬렉션이 아닌 {@code Iterable}, {@code Iterator}, {@code Stream})는
      * 받지 않는다 — rc를 정할 수 없으므로 IllegalArgumentException(코드 버그로 보고 그대로 던진다).
+     *
+     * <p><b>조회 전용이다.</b> 쓰기를 넣으면 실패가 rc로 바뀌어 트랜잭션이 롤백되지 않는다.
+     * 파사드가 막아 주지는 않는다 — 막는 것은 읽기 전용 트랜잭션의 몫이다 (README "주의: 트랜잭션과 exec()").
      */
     <R> DataResultWrapper<R> sel(Supplier<R> query);
 

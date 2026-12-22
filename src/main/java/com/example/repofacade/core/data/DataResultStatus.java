@@ -19,7 +19,7 @@ public enum DataResultStatus implements ResultStatus {
 
     // 제약 위반 — 호출자가 응답으로 변환할 대상
     SQLDUP(20),        // 유니크 위반
-    SQLNULL(21),       // NOT NULL 위반 (그 외 무결성 위반 포함)
+    SQLNULL(21),       // NOT NULL 위반만 (외래키·체크 위반, 값 변환 오류 등은 SYSTEM_ERROR)
 
     // 연결 장애 — 재시도·알람 대상
     SQLDISCON(30),     // DB 연결 단절/획득 실패

@@ -62,6 +62,14 @@ public interface OrderMapper {
             + "#{name, typeHandler=com.example.repofacade.demo.FailingParamTypeHandler}")
     Long selectIdWithFailingParam(String name);
 
+    /** 0으로 나누기 — 조회 중 DB가 돌려주는 값 오류. 스프링은 이것도 DataIntegrityViolationException으로 바꾼다. */
+    @Select("SELECT amount / 0 FROM orders WHERE id = #{id}")
+    BigDecimal selectDividedByZero(long id);
+
+    /** 문자 컬럼을 조건에서 숫자로 변환 — Oracle의 ORA-01722(수치가 부적합)에 해당한다. */
+    @Select("SELECT id FROM orders WHERE CAST(customer_name AS INT) = 1")
+    Long selectByNameAsNumber();
+
     /** SQL 매핑이 없는 메서드 — 매핑 누락 데모용 함정. */
     OrderRow selectWithoutSql(long id);
 

@@ -46,6 +46,7 @@ if (r.noData()) {                                     // C: sqlw_err == SQL_NO_D
 - **0건이 정상인 호출은 `noData()`를 `fail()`보다 먼저 본다.** `valueOr(기본값)`은 장애까지 삼키므로 쓰지 않는다.
 - 실패를 위로 넘길 때는 `r.propagate()`, 새 실패는 `ResultWrapper.fail(...)`, 프레임워크 예외로 바꿀 때는 `r.cause()`를 넘긴다.
 - C의 SELECT INTO 자리는 매퍼를 단건 타입으로 선언하고(2건 이상 → SQLOVF), 단일 컬럼·집계 조회는 SQL에서 NVL로 감싼다.
+- `sel`은 조회 전용이다. 파사드가 쓰기를 막아 주지는 않으므로 조회 서비스는 읽기 전용 트랜잭션으로 둔다.
 
 ## 실행 방법
 
@@ -79,6 +80,7 @@ core/data/  (데이터 계층 — 기술 무관)
   DefaultRepoFacade.java   구현체 — 애플리케이션 전체에 빈 1개 (@Component). 데이터 접근 객체를 들고 있지 않다
   FacadeCallHook.java      파사드 호출 전후 확장점 — 빈으로 등록하면 모든 호출에 적용 (기술별 감시 장치가 쓴다)
   ExceptionClassifier.java 스프링 DataAccessException → DataResultStatus 분류 (코드 버그는 다시 던짐)
+  CallSite.java            실패한 호출의 위치(서비스 줄 -> 매퍼 메서드)를 예외 스택에서 읽는다 — 실패 로그용
   DataExceptionRule.java   기술별 예외 규칙 확장점 — 빈으로 등록하면 일반 규칙보다 먼저 적용 (분류 + 버그 판정)
 
 core/data/mybatis/  (MyBatis + mybatis-spring이 클래스패스에 있을 때만 활성. MyBatis 관련 코드·주의사항은 여기에만 둔다)
@@ -97,7 +99,7 @@ src/test — demo/  (사용 예시 겸 시나리오 테스트. jar에 들어가�
   OrderService.java            파사드를 쓰는 서비스 예시 — @Autowired 필드 주입, rc 분기, 실패 전파, 집계
   AppConfig.java               H2 + MyBatis 조립 (파사드·MyBatis 연동은 스캔으로 자동)
   FailingParamTypeHandler.java 파라미터 세팅 단계 실패(드라이버 오류·연결 끊김) 흉내
-  RepoFacadeScenarioTest.java  JUnit 시나리오 — 조회 결과 / 실패 분류 / 결과 객체 규칙 / 서비스 흐름 / 감시 / 호출 훅
+  RepoFacadeScenarioTest.java  JUnit 시나리오 — 조회 결과 / 실패 분류 / 결과 객체 규칙 / 서비스 흐름 / 실패 로그 / 감시 / 호출 훅
   (resources) init.sql         데모 테이블
 ```
 
@@ -125,21 +127,36 @@ return ResultWrapper.ok(r.value());
 단건인지 목록인지는 **매퍼 메서드의 반환 타입**이 정한다(MyBatis가 그걸 보고 selectOne/selectList를 고른다).
 C의 SELECT INTO처럼 2건 이상을 SQLOVF로 받아야 하는 SQLW는 매퍼를 단건 타입으로 선언한다 — List로 선언하면 2건도 정상이다.
 
-2건 이상이 어떤 예외로 오든 SQLOVF다 — MyBatis 예외 표준화(번역기 교체 등)를 적용하든 안 하든 호출부는 같다.
+MyBatis 예외 표준화(번역기 교체 등)를 적용하든 안 하든 2건 이상은 SQLOVF이고 호출부는 같다.
 
 | 2건 이상이 오는 형태 | 언제 | 잡는 곳 |
 |---|---|---|
 | `TooManyResultsException` (날것) | `SqlSession`을 직접 쓸 때 | `MyBatisExceptionRule` |
 | `MyBatisSystemException` 안의 `TooManyResultsException` | mybatis-spring 기본 번역기 (지금 기본) | `MyBatisExceptionRule` |
-| `TooManyResultsException`이 다른 예외에 한 번 더 감싸인 것 | 사내 프레임워크가 감쌀 때 | `MyBatisExceptionRule` (cause 체인) |
+| `TooManyResultsException`이 다른 `DataAccessException`에 감싸인 것 | 번역기가 다른 스프링 예외로 바꿀 때 | `MyBatisExceptionRule` (cause 체인) |
+| `TooManyResultsException`이 스프링 예외가 아닌 타입에 감싸인 것 | 사내 프레임워크가 감쌀 때 | 직접 등록한 `DataExceptionRule` (없으면 그대로 던져진다) |
 | `IncorrectResultSizeDataAccessException` (cause 유무 무관) | 예외 표준화 번역기를 쓸 때 | `ExceptionClassifier` (타입 일치) |
 
 `IncorrectResultSizeDataAccessException`은 그대로 올 때만 SQLOVF다. 다른 예외에 감싸여 오면 감싼 예외에 따라
 SYSTEM_ERROR(`DataAccessException` 계열)가 되거나 그대로 던져진다 — 0건 `EmptyResultDataAccessException`도 같다.
 
 0건 표준 예외(`EmptyResultDataAccessException`)는 `IncorrectResultSizeDataAccessException`의 하위 타입이지만 SQLOVF가 아니라
-SQL_NO_DATA다. 회사 고유 예외 타입으로 바꾸는 번역기를 쓴다면, 그 타입을 SQLOVF로 분류하는 `DataExceptionRule` 빈을 함께
-등록한다 (등록하지 않으면 파사드가 모르는 예외라 코드 버그로 보고 그대로 던진다).
+SQL_NO_DATA다.
+
+사내 프레임워크나 번역기가 DB 예외를 회사 고유 타입으로 감싼다면, 그 타입을 분류하는 `DataExceptionRule` 빈을 함께 등록한다.
+등록하지 않으면 2건 이상이든 연결 장애든 파사드가 모르는 예외라 그대로 던진다.
+
+```java
+@Bean
+DataExceptionRule frameworkDaoRule() {
+    return e -> {
+        if (!(e instanceof FrameworkDaoException)) { return null; }          // 사내 프레임워크 예외 자리
+        if (DataExceptionRule.hasCause(e, TooManyResultsException.class)) { return DataResultStatus.SQLOVF; }
+        if (DataExceptionRule.isConnectionFailure(e)) { return DataResultStatus.SQLDISCON; }
+        return null;                                                         // 나머지는 그대로 던진다
+    };
+}
+```
 
 ### 0건이 정상인 호출
 
@@ -160,6 +177,15 @@ SQL_NO_DATA다. 회사 고유 예외 타입으로 바꾸는 번역기를 쓴다�
 
 `propagate()`로 계층을 넘겨도 detail·cause는 유지된다. 실패 결과에서 `value()`를 부르면 나는 `IllegalStateException`에도
 원인 예외가 이어진다. 중간모듈이 직접 판단한 실패에 원인을 붙일 때는 `ResultWrapper.fail(status, detail, cause)`를 쓴다.
+
+### 실패 로그
+
+실패가 rc로 바뀔 때 파사드가 상태, 호출한 서비스 위치, 람다가 부른 매퍼 메서드를 로그로 남긴다.
+SYSTEM_ERROR는 ERROR(스택 포함), 나머지는 WARN 한 줄이다. 0건은 예외 없이 판정되므로 로그를 남기지 않는다.
+
+```
+WARN  [repo-facade] SQLOVF [com.example.OrderService.find(OrderService.java:31) -> selectByCustomer]: Expected one result ... but found: 2
+```
 
 ### 파사드 밖 직접 호출 감시 (선택, 기본 off)
 
@@ -238,8 +264,14 @@ SQL_NO_DATA다. 회사 고유 예외 타입으로 바꾸는 번역기를 쓴다�
   매핑 누락(`BindingException`), 파라미터·결과 매핑 오류, NPE 등. 이런 버그는 레거시에 없던, 전환하며 생긴 실패라서
   rc로 바꾸면 "조회오류도 정상 진행" 같은 레거시 분기에 묻혀 조용한 장애가 된다 (예: 컬럼명 오타가 "고객 없음" 응답이나
   목록에서 조용히 빠진 계좌로 나타난다). 버그 판정은 분류보다 먼저 하고, 기술별 판정은 `DataExceptionRule.isCodeBug`로 붙인다.
-- **매핑 오류는 드라이버가 SQLException을 냈어도 버그다.** 문자 컬럼을 숫자 필드로 받거나(그냥 두면 SQLState 22xxx라
-  SQLNULL이 된다), null 파라미터에 jdbcType을 빠뜨려 Oracle이 "부적합한 열 유형: 1111"을 내는 경우(그냥 두면 SYSTEM_ERROR)다.
+- **SQLNULL은 NOT NULL 위반만이다.** 스프링의 `DataIntegrityViolationException`에는 외래키 위반뿐 아니라 0으로 나누기,
+  숫자·날짜 변환 실패(ORA-01722, ORA-01861)도 들어와서, 타입으로 보면 조회 오류가 SQLNULL이 된다. 그래서 오류 번호
+  (ORA-01400, ORA-01407)와 표준 SQLState(23502)로 판별하고, 나머지는 SYSTEM_ERROR로 보내 스택과 함께 ERROR 로그를 남긴다.
+- **cause 체인은 데이터 접근 예외일 때만 본다.** 바깥 타입이 스프링 DAO·트랜잭션 예외나 MyBatis 예외가 아니면 그대로 던진다.
+  체인만 보면 DB 예외를 cause로 품었을 뿐인 예외 — 람다 안에서 rc 확인 없이 `value()`를 부른 버그, 업무 예외 — 가
+  SQLDISCON이나 SQLOVF로 바뀌어 묻힌다.
+- **매핑 오류는 드라이버가 SQLException을 냈어도 버그다.** 문자 컬럼을 숫자 필드로 받거나, null 파라미터에 jdbcType을
+  빠뜨려 Oracle이 "부적합한 열 유형: 1111"을 내는 경우다 (둘 다 그냥 두면 SYSTEM_ERROR가 된다).
   파라미터 쪽은 `TypeException`이 체인에 남아 타입으로 잡는다. 결과 쪽은 mybatis-spring이 MyBatis 예외를 벗기고 안쪽
   SQLException만 변환해서 타입이 남지 않으므로, MyBatis가 붙이는 고정 문구(`Error attempting to get column`)로 잡는다.
   연결 끊김은 어느 단계에서 났든 이 판정보다 먼저 걸러져 SQLDISCON이 된다.
@@ -273,6 +305,11 @@ SQL_NO_DATA다. 회사 고유 예외 타입으로 바꾸는 번역기를 쓴다�
   파사드(core.data)는 확장점만 알고 감시 장치가 있는지 모른다 — MyBatis 관련 코드는 core.data.mybatis에만 있다.
   인터셉터를 빈으로 내놓지 않고 SqlSessionFactory에 직접 붙이는 이유는, 스프링 부트의 MyBatis 자동 설정이
   Interceptor 빈을 알아서 붙여서 스위치가 무시되거나 두 번 붙기 때문이다.
+- **특정 라이브러리의 확장 기능은 다른 방법이 없을 때만 쓴다.** 실패 로그의 호출 위치도 MyBatis 인터셉터로 매퍼 ID를
+  기억하는 대신 예외 스택에서 읽는다(`CallSite`). 데이터 접근 기술이 바뀌어도 그대로 동작하고, 성공한 호출에는 비용이 없다.
+  기본 설정에서 이 모듈이 붙이는 MyBatis 인터셉터는 없다.
+- **`sel` 안의 쓰기는 파사드가 막지 않는다.** 인터셉터로 거부할 수도 있지만 MyBatis에서만 통하고, 읽기 전용은 원래
+  트랜잭션 설정이 맡을 일이다. 설정할 때 주의할 점은 아래 "주의: 트랜잭션과 exec()"에 있다.
 
 ## 주의: 트랜잭션과 exec()
 
@@ -288,6 +325,11 @@ SQL_NO_DATA다. 회사 고유 예외 타입으로 바꾸는 번역기를 쓴다�
 "예외보단 객체로 내야하는 이유.md" Q3의 규칙과 같은 내용이다. 쓰기를 하는 중간모듈이 `ResultWrapper`를 반환하게
 바꿀 때도 같은 문제가 생긴다.
 
+`sel`에 쓰기를 넣어도 같은 문제가 생긴다. 조회 서비스는 `@Transactional(readOnly = true)`로 두되, **이것만으로는 쓰기가
+막히지 않을 수 있다.** 스프링은 기본으로 JDBC 연결에 읽기 전용 힌트만 주고, 이를 지킬지는 드라이버가 정한다 (데모의 H2는
+그대로 커밋한다). Oracle에서 확실히 막으려면 트랜잭션 매니저에 `setEnforceReadOnly(true)`를 켠다 —
+트랜잭션을 시작할 때 `SET TRANSACTION READ ONLY`를 실행한다.
+
 ## 실제 서비스에 적용할 때 확인할 것
 
 기존 전환 서비스(`try { mapper.sel(p) } catch (DataAccessException e)` 형태)를 파사드로 바꿀 때 나오는 항목이다.
@@ -298,6 +340,7 @@ SQL_NO_DATA다. 회사 고유 예외 타입으로 바꾸는 번역기를 쓴다�
 - **원인 예외 넘기기.** 기존 코드가 프레임워크 예외에 원인 예외를 넘기고 있었다면 `r.cause()`로 바꾼다 (0건이면 null).
 - **페이징 매퍼.** 페이징 정보를 함께 받는 매퍼를 람다 안에서 불러도 다음 페이지 여부가 정상으로 세팅되는지 확인한다.
 - **SQL 확인.** Y/N·건수·집계 조회는 NVL 규칙, C의 SELECT INTO 자리는 매퍼 단건 타입 선언을 확인한다.
+- **읽기 전용 설정.** 사내 트랜잭션 매니저가 `enforceReadOnly`를 켜 두었는지, 꺼져 있다면 `readOnly = true`에서 쓰기가 실제로 막히는지 확인한다.
 - **감시는 공통 모듈 전환 전에는 켜지 않는다.** 정적 유틸·중간모듈이 내부에서 매퍼를 파사드 없이 부르면 켜는 순간 전부 거부된다.
 - **레거시 C와 대조한다.** 파사드 분기는 C의 `if (nRet != SUCCESS) { if (sqlw_err == SQL_NO_DATA) … }`와 1:1로 맞으므로,
   `.pc` 원본을 옆에 두고 분기마다 같은 결과인지 본다. 기존 전환 코드에서 0건 검사 누락이나 0건 NPE가 이 과정에서 드러난다.

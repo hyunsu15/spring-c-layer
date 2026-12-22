@@ -22,12 +22,22 @@ public class MyBatisExceptionRule implements DataExceptionRule {
 
     @Override
     public DataResultStatus classify(RuntimeException e) {
+        // 바깥 타입부터 확인 — DB 예외를 cause로 품었을 뿐인 업무 예외·버그는 이 규칙의 대상이 아니다
+        boolean raw = e instanceof PersistenceException;   // SqlSession을 직접 써서 스프링 변환을 거치지 않은 예외
+        if (!raw && !DataExceptionRule.isDataAccessFailure(e)) {
+            return null;
+        }
         // 2건 이상 — MyBatis 고유 형태(TooManyResultsException). 날것으로 오든, mybatis-spring 기본 번역기가
         // MyBatisSystemException(미분류)으로 감싸 오든, 표준화 번역기가 IncorrectResultSizeDataAccessException의 cause로
         // 넣어 오든 cause 체인에 남으므로 여기서 잡는다. 이 규칙이 없으면 감싼 형태가 SYSTEM_ERROR가 된다.
         // 스프링 표준 형태(IncorrectResultSizeDataAccessException)가 그대로 오는 경우는 ExceptionClassifier의 일반 규칙이 잡는다.
         if (DataExceptionRule.hasCause(e, TooManyResultsException.class)) {
             return DataResultStatus.SQLOVF;
+        }
+        // 날것의 MyBatis 예외는 일반 규칙(스프링 예외 전용)이 보지 않으므로 여기서 마저 분류한다.
+        // DB까지 가지 못한 내부 오류는 isCodeBug가 먼저 걸러내므로, 남은 것은 DB가 돌려준 오류다
+        if (raw) {
+            return DataExceptionRule.isConnectionFailure(e) ? DataResultStatus.SQLDISCON : DataResultStatus.SYSTEM_ERROR;
         }
         return null;
     }
@@ -37,7 +47,7 @@ public class MyBatisExceptionRule implements DataExceptionRule {
      * <ul>
      *   <li>파라미터·결과 매핑 오류(TypeException, ResultMapException) — 드라이버가 SQLException을 냈더라도 원인은 매핑이다.
      *       예: null 파라미터에 jdbcType 누락("부적합한 열 유형: 1111"), 문자 컬럼을 숫자 필드로 받기.
-     *       일반 규칙에 맡기면 SYSTEM_ERROR나 SQLNULL 같은 rc로 바뀌어 레거시 분기에 묻힌다.</li>
+     *       일반 규칙에 맡기면 SYSTEM_ERROR rc로 바뀌어 레거시 분기에 묻힌다.</li>
      *   <li>DB까지 가지 못한 MyBatis 내부 오류 — 매핑 누락(BindingException) 등.</li>
      * </ul>
      * 연결 실패와 TooManyResults는 어느 단계에서 났든 버그가 아니다 (일반 규칙과 {@link #classify}가 분류).
