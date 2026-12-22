@@ -14,8 +14,7 @@ import java.util.function.Supplier;
  * if (r.fail()) { ... }   // C 스타일 분기 — r.status().code() != 0 과 동일
  * </pre>
  *
- * 파사드 없이 직접 부르면 예외가 rc로 바뀌지 않는다. 이런 호출을 잡는 감시 장치는 기술별 연동이
- * {@link FacadeCallHook}으로 붙인다.
+ * 파사드 없이 직접 부르면 예외가 rc로 바뀌지 않는다.
  */
 public interface RepoFacade {
 

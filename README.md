@@ -78,20 +78,17 @@ core/data/  (데이터 계층 — 기술 무관)
   RepoFacade.java          sel — 매퍼 호출(람다)을 DataResultWrapper로 감싸는 인터페이스 (단건·목록 구분 없이 하나)
                            (쓰기용 exec는 아직 불필요해 주석 처리 — 필요 시 해제)
   DefaultRepoFacade.java   구현체 — 애플리케이션 전체에 빈 1개 (@Component). 데이터 접근 객체를 들고 있지 않다
-  FacadeCallHook.java      파사드 호출 전후 확장점 — 빈으로 등록하면 모든 호출에 적용 (기술별 감시 장치가 쓴다)
+  FacadeCallHook.java      파사드 호출 전후 확장점 — 빈으로 등록하면 모든 호출에 적용 (기본으로 등록된 훅은 없다)
   ExceptionClassifier.java 스프링 DataAccessException → DataResultStatus 분류 (코드 버그는 다시 던짐)
   CallSite.java            실패한 호출의 위치(서비스 줄 -> 매퍼 메서드)를 예외 스택에서 읽는다 — 실패 로그용
   DataExceptionRule.java   기술별 예외 규칙 확장점 — 빈으로 등록하면 일반 규칙보다 먼저 적용 (분류 + 버그 판정)
 
 core/data/mybatis/  (MyBatis + mybatis-spring이 클래스패스에 있을 때만 활성. MyBatis 관련 코드·주의사항은 여기에만 둔다)
   package-info.java                    MyBatis로 쓸 때 주의 (NVL 규칙, 단건·목록 선언, 예외 래핑)
-  MyBatisRepoFacadeConfiguration.java  조건부 설정 — 예외 규칙·감시 장치 등록, 감시 스위치(GUARD_PROPERTY, 기본 off)
+  MyBatisRepoFacadeConfiguration.java  조건부 설정 — 예외 규칙 등록
   MyBatisPresentCondition.java         활성 조건 (스프링 부트 @ConditionalOnClass 대용)
   MyBatisExceptionRule.java            TooManyResults(날것·래핑됨 모두) → SQLOVF. 파라미터·결과 매핑 오류(드라이버
                                        SQLException 포함)와 DB까지 못 간 MyBatis 내부 오류(매핑 누락 등) → 버그로 다시 던짐
-  FacadeGuard.java                     감시 장치 — 파사드 호출 전후로 "파사드 안" 표시(FacadeCallHook), SqlSessionFactory에 인터셉터 부착
-  FacadeGuardEnabledCondition.java     감시 스위치 조건 — 꺼져 있으면 감시 장치 빈 자체를 등록하지 않는다
-  FacadeGuardInterceptor.java          파사드 밖 매퍼 호출을 SQL 실행 직전에 거부 (감시를 켰을 때만 붙는다)
 
 src/test — demo/  (사용 예시 겸 시나리오 테스트. jar에 들어가지 않는다)
   OrderMapper.java             평범한 @Mapper 인터페이스 — 파사드는 이걸 건드리지 않는다 (데모용 함정 메서드 포함)
@@ -99,7 +96,7 @@ src/test — demo/  (사용 예시 겸 시나리오 테스트. jar에 들어가�
   OrderService.java            파사드를 쓰는 서비스 예시 — @Autowired 필드 주입, rc 분기, 실패 전파, 집계
   AppConfig.java               H2 + MyBatis 조립 (파사드·MyBatis 연동은 스캔으로 자동)
   FailingParamTypeHandler.java 파라미터 세팅 단계 실패(드라이버 오류·연결 끊김) 흉내
-  RepoFacadeScenarioTest.java  JUnit 시나리오 — 조회 결과 / 실패 분류 / 결과 객체 규칙 / 서비스 흐름 / 실패 로그 / 감시 / 호출 훅
+  RepoFacadeScenarioTest.java  JUnit 시나리오 — 조회 결과 / 실패 분류 / 결과 객체 규칙 / 서비스 흐름 / 실패 로그 / MyBatis 연동 / 호출 훅
   (resources) init.sql         데모 테이블
 ```
 
@@ -186,14 +183,6 @@ SYSTEM_ERROR는 ERROR(스택 포함), 나머지는 WARN 한 줄이다. 0건은 �
 ```
 WARN  [repo-facade] SQLOVF [com.example.OrderService.find(OrderService.java:31) -> selectByCustomer]: Expected one result ... but found: 2
 ```
-
-### 파사드 밖 직접 호출 감시 (선택, 기본 off)
-
-매퍼를 파사드 없이 부르면(`orderMapper.selectById(id)`) 예외가 rc로 바뀌지 않는다. 이런 호출을 찾으려면
-설정에 `repo-facade.mybatis.guard.enabled=true`를 넣는다. 켜면 파사드 밖 호출은 SQL 실행 직전에
-`IllegalStateException`(MyBatis가 감싸서 던짐, 메시지에 매퍼 메서드 ID)으로 거부된다.
-공통 모듈이 내부에서 매퍼를 직접 부르거나 프레임워크가 직접 실행하는 SQL(페이징 건수 조회 등)이 있으면 그것도 잡히므로,
-켜기 전에 확인한다 (아래 "실제 서비스에 적용할 때" 참고).
 
 ## 설계 결정
 
@@ -285,9 +274,10 @@ WARN  [repo-facade] SQLOVF [com.example.OrderService.find(OrderService.java:31) 
   타입 일치로 본다 (표준 형태는 감싸이지 않고 그대로 온다는 전제).
 - **MyBatis 연동은 조건부다.** core.data는 스프링 DAO 예외 계층만 알고, MyBatis 고유 처리는
   core.data.mybatis에 모여 있다. MyBatis가 없으면 그 패키지는 통째로 비활성 (조건은 클래스 로드 전에 판정).
+  빌드에서도 선택 의존성(`compileOnly`)이라, MyBatis로 쓰는 쪽이 mybatis·mybatis-spring을 직접 의존성에 넣는다.
   파사드 자체는 람다만 실행하므로 기술 무관이다. 다른 기술(JPA, JdbcTemplate 등)은 `DataExceptionRule`만 붙이면 된다.
 
-### 파사드 구조와 감시
+### 파사드 구조
 
 - **파사드는 빈 하나다 (매퍼별 빈 자동 등록에서 바꿈).** 예전에는 빈 후처리기가 매퍼마다 `RepoFacade<M>` 빈을
   만들었는데, 세 가지 이유로 버렸다.
@@ -297,17 +287,13 @@ WARN  [repo-facade] SQLOVF [com.example.OrderService.find(OrderService.java:31) 
   (2) mybatis-spring 내부 의존: `MapperFactoryBean` 클래스명 문자열과 빈 정의 속성을 읽어야 해서, 사내 프레임워크가
   이를 상속하거나 버전이 바뀌면 파사드가 등록되지 않는다.
   (3) 사내 관례가 `@Autowired` 필드 주입이라 매퍼는 어차피 서비스가 직접 받는다 — 파사드 하나만 더 받으면 된다.
-  잃은 것은 "서비스가 매퍼를 직접 쥐지 않는다"는 구조적 강제인데, 이는 감시 인터셉터로 대신한다.
-- **감시 인터셉터는 기본 off, 스위치로 켠다.** 감시 장치(`FacadeGuard`)가 파사드 호출 전후 확장점(`FacadeCallHook`)으로
-  "파사드 안" 표시를 켜고 끄고, 인터셉터는 SQL 실행 직전 그 표시가 없으면 거부한다. 꺼져 있으면 감시 장치 빈 자체가
-  등록되지 않아 파사드 호출 경로에 아무것도 끼지 않는다. 훅은 등록 순서대로 들어가 역순으로 나오고, `before()`를 마친
-  훅의 `after()`는 뒤쪽 훅이나 본문이 던져도 반드시 불린다 — 표시가 스레드에 남아 감시가 뚫리는 일을 막는다.
-  파사드(core.data)는 확장점만 알고 감시 장치가 있는지 모른다 — MyBatis 관련 코드는 core.data.mybatis에만 있다.
-  인터셉터를 빈으로 내놓지 않고 SqlSessionFactory에 직접 붙이는 이유는, 스프링 부트의 MyBatis 자동 설정이
-  Interceptor 빈을 알아서 붙여서 스위치가 무시되거나 두 번 붙기 때문이다.
+  잃은 것은 "서비스가 매퍼를 직접 쥐지 않는다"는 구조적 강제다. 매퍼를 파사드 없이 부르면
+  예외가 rc로 바뀌지 않는데, 지금은 이를 자동으로 잡지 않는다 (아래 "다음 단계" 참고).
+- **호출 전후 확장점(`FacadeCallHook`)만 두고 기본 훅은 없다.** 훅은 등록 순서대로 들어가 역순으로 나오고, `before()`를
+  마친 훅의 `after()`는 뒤쪽 훅이나 본문이 던져도 반드시 불린다.
 - **특정 라이브러리의 확장 기능은 다른 방법이 없을 때만 쓴다.** 실패 로그의 호출 위치도 MyBatis 인터셉터로 매퍼 ID를
   기억하는 대신 예외 스택에서 읽는다(`CallSite`). 데이터 접근 기술이 바뀌어도 그대로 동작하고, 성공한 호출에는 비용이 없다.
-  기본 설정에서 이 모듈이 붙이는 MyBatis 인터셉터는 없다.
+  이 모듈이 붙이는 MyBatis 인터셉터는 없다.
 - **`sel` 안의 쓰기는 파사드가 막지 않는다.** 인터셉터로 거부할 수도 있지만 MyBatis에서만 통하고, 읽기 전용은 원래
   트랜잭션 설정이 맡을 일이다. 설정할 때 주의할 점은 아래 "주의: 트랜잭션과 exec()"에 있다.
 
@@ -341,7 +327,6 @@ WARN  [repo-facade] SQLOVF [com.example.OrderService.find(OrderService.java:31) 
 - **페이징 매퍼.** 페이징 정보를 함께 받는 매퍼를 람다 안에서 불러도 다음 페이지 여부가 정상으로 세팅되는지 확인한다.
 - **SQL 확인.** Y/N·건수·집계 조회는 NVL 규칙, C의 SELECT INTO 자리는 매퍼 단건 타입 선언을 확인한다.
 - **읽기 전용 설정.** 사내 트랜잭션 매니저가 `enforceReadOnly`를 켜 두었는지, 꺼져 있다면 `readOnly = true`에서 쓰기가 실제로 막히는지 확인한다.
-- **감시는 공통 모듈 전환 전에는 켜지 않는다.** 정적 유틸·중간모듈이 내부에서 매퍼를 파사드 없이 부르면 켜는 순간 전부 거부된다.
 - **레거시 C와 대조한다.** 파사드 분기는 C의 `if (nRet != SUCCESS) { if (sqlw_err == SQL_NO_DATA) … }`와 1:1로 맞으므로,
   `.pc` 원본을 옆에 두고 분기마다 같은 결과인지 본다. 기존 전환 코드에서 0건 검사 누락이나 0건 NPE가 이 과정에서 드러난다.
 
@@ -351,8 +336,8 @@ WARN  [repo-facade] SQLOVF [com.example.OrderService.find(OrderService.java:31) 
   `facade.sel` → `propagate` → 서비스로 이어지는 rc 전달을 처음으로 실제 코드에서 검증하는 단계다.
   쓰기 중간모듈은 위 트랜잭션 규칙을 먼저 정한다. 기존 예외 기반 모듈을 호출부에서 예외 → rc로 바꾸는 어댑터는
   서비스가 결국 다시 예외로 바꾸므로 왕복일 뿐이라 두지 않는다. 프레임워크 정적 유틸은 감싸지 않는다.
-- **감시 경고 모드와 대상 지정.** 거부 대신 로그만 남기는 모드, 감시할 매퍼 네임스페이스·패키지 지정 —
-  공통 모듈 전환이 끝나기 전에도 감시를 켤 수 있게.
+- **파사드 밖 직접 호출 감시.** MyBatis 인터셉터로 만들었던 감시 장치는 라이브러리 종속을 줄이려고 뺐다. 공통 모듈
+  전환이 끝나 필요해지면 스프링 AOP로 매퍼 빈 호출을 감시한다 (매퍼 빈을 가려낼 기준을 먼저 정한다).
 - **테스트 헬퍼.** 서비스 단위 테스트에서 매퍼를 mock으로 두고 실제 파사드를 조립하거나, 가짜 결과를 만드는 core.data 헬퍼.
 - 부트타임 검증: 기동 시 모든 매퍼 메서드의 스테이트먼트 존재 확인.
 - Row → Domain 변환, 호출 감사 로깅: 필요해지면 DefaultRepoFacade 한 곳에 추가하면 전 매퍼에 적용된다.

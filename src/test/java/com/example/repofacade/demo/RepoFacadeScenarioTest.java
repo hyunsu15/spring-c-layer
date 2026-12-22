@@ -14,7 +14,6 @@ import java.sql.SQLException;
 import java.sql.SQLRecoverableException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Map;
 
 import org.apache.ibatis.binding.BindingException;
 import org.apache.ibatis.exceptions.PersistenceException;
@@ -33,7 +32,6 @@ import org.mybatis.spring.SqlSessionFactoryBean;
 import org.mybatis.spring.SqlSessionTemplate;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.core.Ordered;
-import org.springframework.core.env.MapPropertySource;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
@@ -53,7 +51,6 @@ import com.example.repofacade.core.data.DefaultRepoFacade;
 import com.example.repofacade.core.data.ExceptionClassifier;
 import com.example.repofacade.core.data.FacadeCallHook;
 import com.example.repofacade.core.data.RepoFacade;
-import com.example.repofacade.core.data.mybatis.MyBatisRepoFacadeConfiguration;
 
 /**
  * 파사드가 실제로 동작하는지 시나리오별로 검증한다 (H2 + MyBatis, 공용 컨텍스트는 한 번만 띄운다).
@@ -534,36 +531,15 @@ class RepoFacadeScenarioTest {
     }
 
     @Nested
-    @DisplayName("파사드 밖 매퍼 호출 감시 (MyBatis 인터셉터, 기본 off)")
-    class Guard {
+    @DisplayName("MyBatis 연동은 예외 규칙뿐")
+    class MyBatisFootprint {
 
         @Test
-        @DisplayName("기본은 꺼짐 — 매퍼를 직접 불러도 그대로 실행되고, 감시 장치는 등록조차 되지 않는다")
-        void offByDefault() {
-            assertEquals("kim", orderMapper.selectById(1).getCustomerName());
-            assertTrue(ctx.getBeansOfType(FacadeCallHook.class).isEmpty());
+        @DisplayName("MyBatis 인터셉터도 호출 훅도 붙이지 않는다 — 매퍼를 직접 불러도 그대로 실행된다")
+        void attachesNothing() {
             assertTrue(ctx.getBean(SqlSessionFactory.class).getConfiguration().getInterceptors().isEmpty());
-        }
-
-        @Test
-        @DisplayName("켜면 파사드 안 호출은 통과, 직접 호출은 SQL 실행 전에 거부")
-        void onRejectsDirectCall() {
-            try (AnnotationConfigApplicationContext guarded = new AnnotationConfigApplicationContext()) {
-                guarded.getEnvironment().getPropertySources().addFirst(new MapPropertySource("guard",
-                        Map.of(MyBatisRepoFacadeConfiguration.GUARD_PROPERTY, "true")));
-                guarded.register(AppConfig.class);
-                guarded.refresh();
-                RepoFacade guardedFacade = guarded.getBean(RepoFacade.class);
-                OrderMapper guardedMapper = guarded.getBean(OrderMapper.class);
-
-                assertTrue(guardedFacade.sel(() -> guardedMapper.selectById(1)).ok());
-                assertTrue(guarded.getBean(OrderService.class).find(1).ok());
-
-                // MyBatis가 감싸서 던지므로 cause 체인에서 감시 예외를 찾는다
-                RuntimeException e = assertThrows(RuntimeException.class, () -> guardedMapper.selectById(1));
-                assertTrue(DataExceptionRule.hasCause(e, IllegalStateException.class), e.toString());
-                assertTrue(e.getMessage().contains("OrderMapper.selectById"), e.getMessage());
-            }
+            assertTrue(ctx.getBeansOfType(FacadeCallHook.class).isEmpty());
+            assertEquals("kim", orderMapper.selectById(1).getCustomerName());
         }
     }
 
