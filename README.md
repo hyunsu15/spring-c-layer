@@ -79,9 +79,12 @@ core/data/  (데이터 계층 — 기술 무관)
                            (쓰기용 exec는 아직 불필요해 주석 처리 — 필요 시 해제)
   DefaultRepoFacade.java   구현체 — 애플리케이션 전체에 빈 1개 (@Component). 데이터 접근 객체를 들고 있지 않다
   FacadeCallHook.java      파사드 호출 전후 확장점 — 빈으로 등록하면 모든 호출에 적용 (기본으로 등록된 훅은 없다)
-  ExceptionClassifier.java 스프링 DataAccessException → DataResultStatus 분류 (코드 버그는 다시 던짐)
+  ExceptionClassifier.java 예외 → 실패 상태. 규칙을 순서대로 적용하고 로그를 남기기만 한다 (코드 버그는 다시 던짐).
+                           분류 내용은 없다 — 확장할 때 고치지 않는다
   CallSite.java            실패한 호출의 위치(서비스 줄 -> 매퍼 메서드)를 예외 스택에서 읽는다 — 실패 로그용
-  DataExceptionRule.java   기술별 예외 규칙 확장점 — 빈으로 등록하면 일반 규칙보다 먼저 적용 (분류 + 버그 판정)
+  DataExceptionRule.java   기술별·회사별 예외 규칙 확장점 — 빈으로 등록하면 일반 규칙보다 먼저 적용 (분류 + 버그 판정).
+                           회사 코드표의 상태도 돌려줄 수 있다
+  SpringExceptionRule.java 일반 규칙 — 스프링 DataAccessException → DataResultStatus. 빈이 아니라 분류기가 항상 마지막에 적용
 
 core/data/mybatis/  (MyBatis + mybatis-spring이 클래스패스에 있을 때만 활성. MyBatis 관련 코드·주의사항은 여기에만 둔다)
   package-info.java                    MyBatis로 쓸 때 주의 (NVL 규칙, 단건·목록 선언, 예외 래핑)
@@ -98,6 +101,10 @@ src/test — demo/  (사용 예시 겸 시나리오 테스트. jar에 들어가�
   FailingParamTypeHandler.java 파라미터 세팅 단계 실패(드라이버 오류·연결 끊김) 흉내
   RepoFacadeScenarioTest.java  JUnit 시나리오 — 조회 결과 / 실패 분류 / 결과 객체 규칙 / 서비스 흐름 / 실패 로그 / MyBatis 연동 / 호출 훅
   (resources) init.sql         데모 테이블
+
+src/test — example/  (회사에 맞게 바꿀 때 복사해 갈 예시. jar에 들어가지 않는다)
+  CompanyDataStatus.java       회사에만 있는 상태 코드표 (SQLBUSY=40)
+  CompanyExceptionRules.java   회사 예외 규칙 빈 모음 — 락 대기 실패·데드락 → SQLBUSY
 ```
 
 ## 사용법
@@ -132,7 +139,7 @@ MyBatis 예외 표준화(번역기 교체 등)를 적용하든 안 하든 2건 �
 | `MyBatisSystemException` 안의 `TooManyResultsException` | mybatis-spring 기본 번역기 (지금 기본) | `MyBatisExceptionRule` |
 | `TooManyResultsException`이 다른 `DataAccessException`에 감싸인 것 | 번역기가 다른 스프링 예외로 바꿀 때 | `MyBatisExceptionRule` (cause 체인) |
 | `TooManyResultsException`이 스프링 예외가 아닌 타입에 감싸인 것 | 사내 프레임워크가 감쌀 때 | 직접 등록한 `DataExceptionRule` (없으면 그대로 던져진다) |
-| `IncorrectResultSizeDataAccessException` (cause 유무 무관) | 예외 표준화 번역기를 쓸 때 | `ExceptionClassifier` (타입 일치) |
+| `IncorrectResultSizeDataAccessException` (cause 유무 무관) | 예외 표준화 번역기를 쓸 때 | `SpringExceptionRule` (타입 일치) |
 
 `IncorrectResultSizeDataAccessException`은 그대로 올 때만 SQLOVF다. 다른 예외에 감싸여 오면 감싼 예외에 따라
 SYSTEM_ERROR(`DataAccessException` 계열)가 되거나 그대로 던져진다 — 0건 `EmptyResultDataAccessException`도 같다.
@@ -155,6 +162,42 @@ DataExceptionRule frameworkDaoRule() {
 }
 ```
 
+### 회사에 맞게 바꾸기 — 번호·상태·예외
+
+| 회사마다 다른 것 | 할 일 |
+|---|---|
+| 번호 (예: SQL_NO_DATA가 1403) | `DataResultStatus`의 숫자만 고친다. 분기는 `==`라 다른 코드는 그대로다 |
+| 회사에만 있는 상태 (예: 락 대기) | 회사 enum을 만들고, 그 상태를 돌려주는 `DataExceptionRule` 빈을 등록한다 |
+| 사내 프레임워크의 고유 예외 | 그 타입을 분류하는 `DataExceptionRule` 빈을 등록한다 (바로 위 예시) |
+
+**`ExceptionClassifier`와 `SpringExceptionRule`은 고치지 않는다.** 회사 코드는 회사 패키지에 새 파일로만 둔다.
+아래 코드는 `src/test`의 `example` 패키지에 파일로 있다 (`CompanyDataStatus`, `CompanyExceptionRules`). 회사 패키지로 복사해서
+바꿔 쓴다. `src/main`에 두지 않은 것은 컴포넌트 스캔에 잡혀 예시 규칙이 운영에 적용될 수 있기 때문이다.
+
+```java
+public enum CompanyDataStatus implements ResultStatus {
+    SQLBUSY(40);                                          // 락 대기 실패, 데드락
+    private final int code;
+    CompanyDataStatus(int code) { this.code = code; }
+    public int code() { return code; }
+}
+
+@Bean
+DataExceptionRule lockRule() {
+    return e -> e instanceof PessimisticLockingFailureException ? CompanyDataStatus.SQLBUSY : null;
+}
+
+if (r.status() == CompanyDataStatus.SQLBUSY) { ... }      // 호출부 — 비교 방법은 같다
+```
+
+- 호출부가 실제로 다르게 분기할 상태만 만든다. 나머지는 SYSTEM_ERROR로 둔다.
+- 등록한 규칙은 일반 규칙보다 먼저 적용되므로 대상 타입을 좁게 잡는다. `DataAccessException` 전체를 받으면 중복·연결 장애까지
+  가로챈다. 규칙이 여러 개면 `@Order`로 순서를 정한다 — `MyBatisExceptionRule`도 그중 하나라서, 2건 이상을 회사 상태로
+  바꾸려면 회사 규칙에 `@Order`를 붙여야 한다.
+- 규칙이 무엇을 돌려주든 잘못된 SQL 같은 코드 버그는 그대로 던져진다 (버그 판정이 먼저다).
+- 번호는 10~99에서 비어 있는 것을 쓴다. 성공 번호(0)나 `SUCCESS`를 돌려주면 `IllegalArgumentException`으로 거부된다.
+  1은 `FAIL`과 겹치는데 막아 주지 않는다 — Oracle 번호를 그대로 쓰면 ORA-00001(중복)이 여기에 걸린다.
+
 ### 0건이 정상인 호출
 
 결과가 0건이면 단건·목록 모두 SQL_NO_DATA(실패)다. 페이징 루프의 마지막 페이지, "없으면 공백" 같은 호출은
@@ -169,7 +212,7 @@ DataExceptionRule frameworkDaoRule() {
 |---|---|---|
 | 성공 | null | null |
 | 0건 (매퍼가 null·빈 결과를 반환) | "조회 결과 없음" | null — 예외 없이 판정했으므로 |
-| SQLOVF / SQLDUP / SQLNULL / SQLDISCON / SYSTEM_ERROR | 원인 예외의 메시지 | 항상 있음 — 예외를 분류해서만 나온다 |
+| SQLOVF / SQLDUP / SQLNULL / SQLDISCON / SYSTEM_ERROR, 규칙이 돌려준 회사 상태 | 원인 예외의 메시지 | 항상 있음 — 예외를 분류해서만 나온다 |
 | 코드 버그 (잘못된 SQL, 매핑 오류 등) | — | 결과 객체가 없다. 예외가 그대로 던져진다 |
 
 `propagate()`로 계층을 넘겨도 detail·cause는 유지된다. 실패 결과에서 `value()`를 부르면 나는 `IllegalStateException`에도
@@ -178,7 +221,7 @@ DataExceptionRule frameworkDaoRule() {
 ### 실패 로그
 
 실패가 rc로 바뀔 때 파사드가 상태, 호출한 서비스 위치, 람다가 부른 매퍼 메서드를 로그로 남긴다.
-SYSTEM_ERROR는 ERROR(스택 포함), 나머지는 WARN 한 줄이다. 0건은 예외 없이 판정되므로 로그를 남기지 않는다.
+SYSTEM_ERROR는 ERROR(스택 포함), 나머지(회사 상태 포함)는 WARN 한 줄이다. 0건은 예외 없이 판정되므로 로그를 남기지 않는다.
 
 ```
 WARN  [repo-facade] SQLOVF [com.example.OrderService.find(OrderService.java:31) -> selectByCustomer]: Expected one result ... but found: 2
@@ -247,6 +290,15 @@ WARN  [repo-facade] SQLOVF [com.example.OrderService.find(OrderService.java:31) 
 
 ### 실패 분류 (`ExceptionClassifier`)
 
+- **분류기는 닫아 두고 규칙(`DataExceptionRule`)으로 연다.** 회사별 분류를 분류기에 `if`로 더하면 회사마다 공통 코드가
+  갈라져 이 저장소의 수정분을 받기 어렵다. 그래서 규칙이 `DataResultStatus`가 아니라 `ResultStatus`를 돌려주게 해서
+  회사 코드표의 상태도 쓸 수 있게 했다. 대신 성공 상태도 타입상 돌려줄 수 있게 되므로 결과 생성 시 거부한다.
+  공통 코드표 전체를 회사가 선언하게 하지는 않았다 — 한 회사 안에서 코드표는 하나라 얻는 것이 없고, 파사드·분류기·MyBatis
+  규칙이 모두 매핑을 거쳐야 하며, 공통 모듈이 `== DataResultStatus.SQLDUP`로 비교할 수 없게 된다.
+- **일반 규칙은 분류기 밖(`SpringExceptionRule`)에 두되 빈으로 만들지 않는다.** 분류기에는 적용 순서와 로그만 남는다.
+  빈으로 두면 설정에서 빠지거나 다른 규칙과 순서가 섞일 수 있다 — 빠지면 중복·연결 장애 같은 DB 실패가 rc가 아니라 예외로
+  던져지고, 먼저 적용되면 감싸여 온 예외가 SYSTEM_ERROR로 뭉개진다. 그래서 분류기가 직접 만들어 항상 마지막에 붙인다.
+  MyBatis 규칙과 함께 예시로 빼지 않은 것도 같은 이유다 — 회사가 아니라 프레임워크에 맞춘 규칙이라 항상 필요하다.
 - **C가 rc로 받던 실패만 rc로 바꾼다.** 데이터 상태(SQL_NO_DATA / SQLOVF / SQLDUP / SQLNULL)와
   DB 장애(SQLDISCON, 그 외 DB 오류는 SYSTEM_ERROR). 코드가 원인인 실패는 그대로 던진다 — 복구가 아니라 수정 대상이므로:
   잘못된 SQL(`BadSqlGrammarException` — 스프링에선 이것도 DataAccessException이라 따로 걸러야 한다),

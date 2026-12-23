@@ -9,17 +9,30 @@ import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.dao.RecoverableDataAccessException;
 import org.springframework.transaction.TransactionException;
 
+import com.example.repofacade.core.ResultStatus;
+
 /**
- * 기술별 예외 분류 규칙. {@link ExceptionClassifier}가 일반 규칙(스프링 DataAccessException 계층)보다
- * 먼저 적용한다 — 기술별 예외는 보통 스프링의 미분류 예외로 감싸여 오므로, 일반 규칙이 먼저 보면 SYSTEM_ERROR로 뭉개진다.
+ * 예외 분류 규칙 — 기술별·회사별 분류를 붙이는 확장점. {@link ExceptionClassifier}를 고치지 않고 여기에 붙인다.
+ * 분류기는 이 규칙들을 일반 규칙({@link SpringExceptionRule} — 스프링 DataAccessException 계층)보다 먼저 적용한다
+ * — 기술별 예외는 보통 스프링의 미분류 예외로 감싸여 오므로, 일반 규칙이 먼저 보면 SYSTEM_ERROR로 뭉개진다.
  *
  * 빈으로 등록하면 자동으로 적용된다. 여러 개면 {@code @Order} 순서.
+ *
+ * <p>공통 코드표({@link DataResultStatus})에 없는 상태가 필요하면 회사 코드표를 enum으로 만들어 돌려준다.
+ * <pre>{@code
+ * DataExceptionRule lockRule =
+ *         e -> e instanceof PessimisticLockingFailureException ? CompanyDataStatus.SQLBUSY : null;
+ * }</pre>
  */
 @FunctionalInterface
 public interface DataExceptionRule {
 
-    /** 분류할 수 있으면 상태를, 이 규칙의 대상이 아니면 null(다음 규칙으로)을 돌려준다. */
-    DataResultStatus classify(RuntimeException e);
+    /**
+     * 분류할 수 있으면 실패 상태를, 이 규칙의 대상이 아니면 null(다음 규칙으로)을 돌려준다.
+     * 일반 규칙보다 먼저 보므로 대상 타입을 좁게 잡는다 — {@code DataAccessException} 전체를 받으면 0건·중복까지 가로챈다.
+     * 성공 상태를 돌려주면 IllegalArgumentException — DB 예외가 성공 결과로 바뀌는 것을 막는다.
+     */
+    ResultStatus classify(RuntimeException e);
 
     /**
      * 고칠 대상(코드 버그)이면 true — rc로 바꾸지 않고 그대로 던진다. {@link #classify}보다 먼저 본다.

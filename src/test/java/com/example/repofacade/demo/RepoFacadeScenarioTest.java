@@ -32,6 +32,7 @@ import org.mybatis.spring.SqlSessionFactoryBean;
 import org.mybatis.spring.SqlSessionTemplate;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.core.Ordered;
+import org.springframework.dao.CannotAcquireLockException;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
@@ -51,6 +52,7 @@ import com.example.repofacade.core.data.DefaultRepoFacade;
 import com.example.repofacade.core.data.ExceptionClassifier;
 import com.example.repofacade.core.data.FacadeCallHook;
 import com.example.repofacade.core.data.RepoFacade;
+import com.example.repofacade.example.CompanyDataStatus;
 
 /**
  * 파사드가 실제로 동작하는지 시나리오별로 검증한다 (H2 + MyBatis, 공용 컨텍스트는 한 번만 띄운다).
@@ -276,13 +278,56 @@ class RepoFacadeScenarioTest {
             }
             DataExceptionRule rule = e -> e instanceof FrameworkDaoException
                     && DataExceptionRule.hasCause(e, TooManyResultsException.class) ? DataResultStatus.SQLOVF : null;
+            assertSame(DataResultStatus.SQLOVF,
+                    selWithRule(rule, new FrameworkDaoException(new TooManyResultsException("2건"))).status());
+        }
+
+        @Test
+        @DisplayName("회사 고유 상태(example 패키지) — 분류기를 고치지 않고 규칙 빈으로 더한다. 전파해도 그대로, 나머지 분류는 영향 없음")
+        void companyStatusByRule() {
+            RuntimeException lock = new CannotAcquireLockException("락 대기", new SQLException("ORA-00054", "61000", 54));
+            assertSame(DataResultStatus.SYSTEM_ERROR, selWithRule(e -> null, lock).status(), "규칙이 없으면 SYSTEM_ERROR");
+
+            // 공용 컨텍스트에는 example.CompanyExceptionRules가 컴포넌트 스캔으로 등록돼 있다
+            DataResultWrapper<Object> r = facade.sel(() -> {
+                throw lock;
+            });
+            assertTrue(r.fail());
+            assertFalse(r.noData());
+            assertSame(CompanyDataStatus.SQLBUSY, r.status());
+            assertSame(lock, r.cause());
+            assertSame(CompanyDataStatus.SQLBUSY, r.propagate().status());
+
+            assertSame(DataResultStatus.SQLDUP, statusOfThrown(new DuplicateKeyException("중복")));
+        }
+
+        @Test
+        @DisplayName("규칙이 잘못된 SQL까지 상태로 돌려줘도 코드 버그는 그대로 던진다")
+        void ruleCannotHideCodeBug() {
+            RuntimeException badSql = new InvalidDataAccessResourceUsageException("컬럼명 오타");
+            assertSame(badSql, assertThrows(RuntimeException.class,
+                    () -> selWithRule(e -> CompanyDataStatus.SQLBUSY, badSql)));
+        }
+
+        @Test
+        @DisplayName("규칙이 성공 상태나 성공 번호(0)를 돌려주면 거부 — DB 예외가 성공 결과로 바뀌지 않고, 원래 예외는 cause로 남는다")
+        void ruleReturningSuccessRejected() {
+            RuntimeException dup = new DuplicateKeyException("중복");
+            for (ResultStatus wrong : List.of(CommonResultStatus.SUCCESS, TypoStatus.OOPS)) {
+                assertSame(dup, assertThrows(IllegalArgumentException.class,
+                        () -> selWithRule(e -> wrong, dup)).getCause());
+            }
+        }
+
+        /** 규칙 하나를 빈으로 등록한 파사드에서, 데이터 접근 기술이 이 예외를 던졌을 때의 결과. */
+        private DataResultWrapper<Object> selWithRule(DataExceptionRule rule, RuntimeException thrown) {
             try (AnnotationConfigApplicationContext custom = new AnnotationConfigApplicationContext()) {
                 custom.register(DefaultRepoFacade.class, ExceptionClassifier.class);
-                custom.registerBean("frameworkRule", DataExceptionRule.class, () -> rule);
+                custom.registerBean("customRule", DataExceptionRule.class, () -> rule);
                 custom.refresh();
-                assertSame(DataResultStatus.SQLOVF, custom.getBean(RepoFacade.class).sel(() -> {
-                    throw new FrameworkDaoException(new TooManyResultsException("2건"));
-                }).status());
+                return custom.getBean(RepoFacade.class).sel(() -> {
+                    throw thrown;
+                });
             }
         }
 

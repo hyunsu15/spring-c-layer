@@ -9,10 +9,11 @@ import com.example.repofacade.core.ResultWrapper;
 /**
  * 파사드(RepoFacade)의 데이터 접근 결과. C의 (rc, out 파라미터) 관례에 대응한다.
  *
- * 상태는 성공이면 {@link CommonResultStatus#SUCCESS}, 실패면 {@link DataResultStatus} 중 하나다.
+ * 상태는 성공이면 {@link CommonResultStatus#SUCCESS}, 실패면 {@link DataResultStatus} 중 하나
+ * 또는 등록된 {@link DataExceptionRule}이 돌려준 회사 코드표의 상태다.
  * 비교는 {@code r.status() == DataResultStatus.SQLDUP}처럼 {@code ==}로 한다.
  *
- * <p><b>생성은 파사드만 한다.</b> 생성자와 생성용 팩토리({@code ok(T)}, {@code fail(DataResultStatus, String)})는
+ * <p><b>생성은 파사드만 한다.</b> 생성자와 생성용 팩토리({@code ok(T)}, {@code fail(ResultStatus, String)})는
  * package-private이라 core.data 밖에서는 만들 수 없다 — 이 타입을 보면 "파사드가 DB에서 받아 온 결과"임이 보장된다.
  * 사용(받기·분기·값 꺼내기·전파)은 어디서나 된다: {@code ok()} / {@code fail()} / {@code status()} / {@code value()} /
  * {@code detail()} / {@code valueOr()} / {@code propagate()}는 public이다.
@@ -50,7 +51,7 @@ public final class DataResultWrapper<T> {
         // 실패인데 번호가 성공 번호면 C 쪽은 rc만 보고 성공으로 읽는다 — 코드표의 번호 실수를 첫 사용에서 잡는다
         if (!status.ok() && status.code() == CommonResultStatus.SUCCESS.code()) {
             throw new IllegalArgumentException("실패 상태가 성공 번호(rc=" + status.code() + ")를 쓴다: "
-                    + status.getClass().getName() + "." + status.name());
+                    + status.getClass().getName() + "." + status.name(), cause);
         }
         this.status = status;
         this.value = value;
@@ -64,12 +65,18 @@ public final class DataResultWrapper<T> {
     }
 
     /** 예외 없이 판정된 실패(0건) 생성 — package-private, 파사드 전용. */
-    static <T> DataResultWrapper<T> fail(DataResultStatus status, String detail) {
+    static <T> DataResultWrapper<T> fail(ResultStatus status, String detail) {
         return fail(status, detail, null);
     }
 
-    /** 예외에서 분류된 실패 생성 — package-private, 분류기 전용. */
-    static <T> DataResultWrapper<T> fail(DataResultStatus status, String detail, Throwable cause) {
+    /**
+     * 예외에서 분류된 실패 생성 — package-private, 분류기 전용.
+     * 규칙({@link DataExceptionRule})이 실수로 성공 상태를 돌려주면 DB 예외가 성공(값 null)으로 바뀌므로 거부한다.
+     */
+    static <T> DataResultWrapper<T> fail(ResultStatus status, String detail, Throwable cause) {
+        if (status.ok()) {
+            throw new IllegalArgumentException("성공 상태로 실패 결과를 만들 수 없다: " + status.name(), cause);
+        }
         return new DataResultWrapper<>(status, null, detail, cause);
     }
 
@@ -97,7 +104,8 @@ public final class DataResultWrapper<T> {
     /**
      * rc로 바뀐 원래 예외. 성공이면 null.
      * <ul>
-     *   <li>SQLOVF / SQLDUP / SQLNULL / SQLDISCON / SYSTEM_ERROR — 항상 있다 (예외를 분류해서만 나오는 상태).</li>
+     *   <li>SQLOVF / SQLDUP / SQLNULL / SQLDISCON / SYSTEM_ERROR, 규칙이 돌려준 회사 상태 — 항상 있다
+     *       (예외를 분류해서만 나오는 상태).</li>
      *   <li>SQL_NO_DATA — 데이터 접근 객체가 null·빈 결과를 돌려준 경우(MyBatis 매퍼)는 예외가 없으므로 null.
      *       0건을 예외로 알리는 기술(JdbcTemplate의 EmptyResultDataAccessException 등)을 거친 경우만 있다.</li>
      * </ul>

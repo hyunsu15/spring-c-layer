@@ -9,6 +9,9 @@ import com.example.repofacade.core.ResultStatus;
  * {@link ResultStatus}를 구현하므로 데이터 실패를 일반 결과(ResultWrapper)로 rc 그대로 올려 보낼 수 있다.
  * 0~99는 공통·데이터 계층 대역이다 — 도메인 코드표는 100 이상을 쓴다.
  *
+ * 번호가 회사 기준과 다르면 여기 숫자만 고친다 — 분기는 {@code ==}라 다른 코드는 그대로다.
+ * 회사에만 있는 상태는 여기에 더하지 않고 회사 enum으로 만들어 {@link DataExceptionRule}로 붙인다.
+ *
  * 성공은 두지 않는다 — 성공은 {@link com.example.repofacade.core.CommonResultStatus#SUCCESS} 하나뿐이다.
  */
 public enum DataResultStatus implements ResultStatus {
